@@ -21,10 +21,6 @@ on:
         type: choice
         options:
           - '1'
-          - '2'
-          - '3'
-          - '4'
-          - '5'
 permissions:
   contents: read
   id-token: write
@@ -33,7 +29,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   worker:
-    if: ${{ true && github.event_name == 'workflow_dispatch' && contains(fromJSON('["1","2","3","4","5"]'), inputs.slot) }}
+    if: ${{ false && github.event_name == 'workflow_dispatch' && contains(fromJSON('[]'), inputs.slot) }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
