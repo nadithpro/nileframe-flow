@@ -2477,6 +2477,95 @@ class HQSourceAdapterContract(unittest.TestCase):
     def tearDown(self):
         runner._HQ_TRANSPORT.routes={}
 
+    def test_stream_timeout_base_exception_retries_and_discards_cached_http(self):
+        from curl_cffi.requests.exceptions import RequestException
+        from unittest.mock import MagicMock
+        page=self.soup('<h1>Recovered</h1>');session=MagicMock()
+        with patch.object(runner._SOURCE_HTTP,'state',{'session':session},create=True),patch.object(runner,'_hq_read_html',side_effect=[RequestException('private',28),page]) as read,patch.object(runner.time,'sleep'):
+            self.assertIs(runner._hq_http_html('https://hqporner.com/'),page)
+            self.assertIsNone(runner._SOURCE_HTTP.state);session.close.assert_called_once();self.assertEqual(read.call_count,2)
+
+    def test_base_stream_network_errors_reach_ordinary_browser_fallback(self):
+        from curl_cffi.requests.exceptions import RequestException
+        page=self.soup('<h1>Recovered</h1>')
+        for code in (28,92):
+            runner._HQ_TRANSPORT.routes={}
+            with patch.object(runner,'_hq_http_html',side_effect=RequestException('private',code)),patch.object(runner,'_hq_rendered_html',return_value=page) as browser,patch.object(runner,'custom_playwright_available',return_value=True):
+                self.assertIs(runner._hq_html('https://hqporner.com/'),page);browser.assert_called_once()
+
+    def test_transient_http_then_blocked_browser_rechecks_fresh_http_once(self):
+        from curl_cffi.requests.exceptions import RequestException
+        page=self.soup('<h1>Recovered by HTTP</h1>')
+        blocked=ValueError('Provider blocked this worker; no interactive verification is available')
+        with patch.object(runner,'_hq_http_html',side_effect=[RequestException('private',28),page]) as http,patch.object(runner,'_hq_rendered_html',side_effect=blocked),patch.object(runner,'custom_playwright_available',return_value=True):
+            self.assertIs(runner._hq_html('https://hqporner.com/'),page);self.assertEqual(http.call_count,2)
+            self.assertNotIn('hqporner.com',runner._HQ_TRANSPORT.routes)
+        runner._HQ_TRANSPORT.routes={}
+        with patch.object(runner,'_hq_http_html',side_effect=urllib.error.HTTPError('https://hqporner.com/',403,'private',{},None)) as http,patch.object(runner,'_hq_rendered_html',side_effect=blocked),patch.object(runner,'custom_playwright_available',return_value=True):
+            with self.assertRaises(ValueError):runner._hq_html('https://hqporner.com/')
+            http.assert_called_once()
+
+    def test_invalid_curl_configuration_is_not_retried_or_sent_to_browser(self):
+        from curl_cffi.requests.exceptions import RequestException
+        for code in (0,43):
+            with patch.object(runner,'_hq_read_html',side_effect=RequestException('private',code)) as read,patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=True),patch.object(runner.time,'sleep'):
+                with self.assertRaises(RequestException):runner._hq_html('https://hqporner.com/')
+                read.assert_called_once();browser.assert_not_called()
+
+    def test_http_recheck_does_not_outlive_real_cancellation(self):
+        from curl_cffi.requests.exceptions import RequestException
+        cancelled=[False]
+        def blocked(*_args,**_kwargs):
+            cancelled[0]=True;raise ValueError('Provider blocked this worker; no interactive verification is available')
+        with patch.object(runner,'_hq_http_html',side_effect=RequestException('private',28)) as http,patch.object(runner,'_hq_rendered_html',side_effect=blocked),patch.object(runner,'custom_playwright_available',return_value=True):
+            with self.assertRaises(runner.StopWork):runner._hq_html('https://hqporner.com/',cancel_check=lambda:cancelled[0])
+            http.assert_called_once()
+
+    def test_browser_control_errors_are_never_hidden_by_http_recheck(self):
+        from curl_cffi.requests.exceptions import RequestException
+        for error in (runner.RemoteError(401,'private'),runner.RemoteError(429,'private')):
+            runner._HQ_TRANSPORT.routes={}
+            with patch.object(runner,'_hq_http_html',side_effect=RequestException('private',28)) as http,patch.object(runner,'_hq_rendered_html',side_effect=error),patch.object(runner,'custom_playwright_available',return_value=True):
+                with self.assertRaises(runner.RemoteError) as caught:runner._hq_html('https://hqporner.com/')
+                self.assertIs(caught.exception,error);http.assert_called_once()
+
+    def test_stream_failure_preserves_original_error_and_reopens_session(self):
+        from curl_cffi.requests.exceptions import RequestException
+        from unittest.mock import MagicMock
+        first,second=MagicMock(),MagicMock()
+        timeout=RequestException('private signed URL',28)
+        def body():
+            yield b'<h1>Partial'
+            raise timeout
+        for session in (first,second):
+            session.get.return_value.status_code=200;session.get.return_value.url='https://hqporner.com/'
+        first.get.return_value.iter_content.return_value=body()
+        first.get.return_value.close.side_effect=RuntimeError('private cleanup')
+        first.close.side_effect=RuntimeError('private cleanup')
+        second.get.return_value.iter_content.return_value=iter([b'<h1>Recovered</h1>'])
+        with patch.object(runner._SOURCE_HTTP,'state',None,create=True),patch('curl_cffi.requests.Session',side_effect=[first,second]) as factory:
+            with self.assertRaises(RequestException) as caught:runner._hq_read_html('https://hqporner.com/')
+            self.assertIs(caught.exception,timeout);self.assertIsNone(runner._SOURCE_HTTP.state)
+            self.assertEqual(runner._hq_read_html('https://hqporner.com/').h1.text,'Recovered');self.assertEqual(factory.call_count,2)
+            runner.close_source_http()
+
+    def test_http_denial_is_not_replaced_by_a_cleanup_timeout(self):
+        from curl_cffi.requests.exceptions import RequestException
+        from unittest.mock import MagicMock
+        session=MagicMock();session.get.return_value.status_code=403
+        session.get.return_value.close.side_effect=RequestException('private',28)
+        with patch.object(runner._SOURCE_HTTP,'state',None,create=True),patch('curl_cffi.requests.Session',return_value=session):
+            with self.assertRaises(urllib.error.HTTPError) as caught:runner._hq_open('https://hqporner.com/')
+            self.assertEqual(caught.exception.code,403);self.assertIsNone(runner._SOURCE_HTTP.state)
+
+    def test_curl_timeout_diagnostics_include_only_numeric_code(self):
+        from curl_cffi.requests.exceptions import RequestException
+        error=RequestException('https://private.test/?signed=SECRET',28)
+        self.assertEqual(runner.custom_download_failure(error),'source_timeout')
+        self.assertEqual(runner.source_browse_failure(error),'The source website did not respond before the request deadline.')
+        with redirect_stderr(io.StringIO()) as logs:runner.report_failure(error,phase='fetching a source listing')
+        self.assertIn('curl 28',logs.getvalue());self.assertNotIn('SECRET',logs.getvalue())
+
     def test_dual_transport_keeps_fast_http_when_it_works(self):
         page=self.soup('<h3 class="meta-data-title"><a href="/hdporn/1-test.html">Test</a></h3>')
         with patch.object(runner,'_hq_http_html',return_value=page) as http,patch.object(runner,'_hq_rendered_html') as browser,patch.object(runner,'custom_playwright_available',return_value=True):
@@ -2498,9 +2587,10 @@ class HQSourceAdapterContract(unittest.TestCase):
     def test_dual_transport_recovers_http_if_preferred_browser_breaks(self):
         page=self.soup('<h1>Public title</h1>')
         runner._HQ_TRANSPORT.routes={'hqporner.com':runner.time.monotonic()+300}
-        with patch.object(runner,'_hq_http_html',return_value=page),patch.object(runner,'_hq_rendered_html',side_effect=ConnectionError('fixture')),patch.object(runner,'custom_playwright_available',return_value=True):
+        with patch.object(runner,'_hq_http_html',return_value=page) as http,patch.object(runner,'_hq_rendered_html',side_effect=ConnectionError('fixture')),patch.object(runner,'custom_playwright_available',return_value=True):
             self.assertIs(runner._hq_html('https://hqporner.com/'),page)
             self.assertNotIn('hqporner.com',runner._HQ_TRANSPORT.routes)
+            self.assertGreater(http.call_args.kwargs['deadline'],runner.time.monotonic()+25)
 
     def test_dual_transport_detects_http_200_challenge_but_does_not_replay_404_or_429(self):
         challenge=self.soup('<title>Just a moment...</title>Checking your browser')
@@ -2827,6 +2917,7 @@ class HostedSourceParityRegression(unittest.TestCase):
             self.assertTrue(runner._manual_source_verification(page,'RexPorn','h1'))
         page.mouse.move.assert_called_once_with(12,20)
         page.mouse.click.assert_called_once_with(12,34)
+        self.assertEqual(page.bring_to_front.call_count,2)
         page.goto.assert_not_called();page.reload.assert_not_called()
         self.assertEqual(calls[-1],('/verification/fixture/close',{'completed':True}))
 
@@ -2840,6 +2931,7 @@ class HostedSourceParityRegression(unittest.TestCase):
         with patch.object(runner._VERIFICATION,'worker',worker,create=True):
             self.assertFalse(runner._manual_source_verification(page,'JoysPorn','h1'))
         page.mouse.click.assert_not_called()
+        page.bring_to_front.assert_not_called()
         self.assertEqual(worker.api.call_args.args,('/verification/fixture/close',{'completed':False}))
 
     def test_hq_browser_state_survives_idle_close_without_being_given_to_other_sites(self):
@@ -2853,9 +2945,14 @@ class HostedSourceParityRegression(unittest.TestCase):
         with patch.dict(sys.modules,{'playwright.sync_api':module}):
             with runner._source_browser('HQPorner',1000):pass
             runner.close_source_browser()
+            runner._SOURCE_BROWSER.profiles['HQPorner']=(runner.time.monotonic()-600,profile)
             with runner._source_browser('HQPorner',1000):pass
             self.assertEqual(browser.new_context.call_args.kwargs['storage_state'],profile)
             with runner._source_browser('JoysPorn',1000):pass
+            self.assertNotIn('storage_state',browser.new_context.call_args.kwargs)
+            runner.close_source_browser()
+            runner._SOURCE_BROWSER.profiles['HQPorner']=(runner.time.monotonic()-3601,profile)
+            with runner._source_browser('HQPorner',1000):pass
             self.assertNotIn('storage_state',browser.new_context.call_args.kwargs)
 
     def test_rendered_sources_never_fall_back_to_plain_http_when_runtime_is_missing(self):
@@ -3002,6 +3099,23 @@ class HostedSourceParityRegression(unittest.TestCase):
                     if owned:runner._stop_source_driver(owned)
                     process.wait(timeout=5)
                 except (ProcessLookupError,subprocess.TimeoutExpired):pass
+
+    def test_remote_headed_browser_requires_private_display_and_local_windows_stays_hidden(self):
+        with TemporaryDirectory() as root:
+            authority=Path(root)/'authority';authority.write_bytes(b'fixture')
+            environment={'FLOW_BROWSER_VIRTUAL_DISPLAY':'1','DISPLAY':':99','XAUTHORITY':str(authority)}
+            with patch.dict(runner.os.environ,environment),patch.object(runner.sys,'platform','win32'):
+                self.assertTrue(runner._source_browser_launch_options(1000)['headless'])
+            with patch.dict(runner.os.environ,environment),patch.object(runner.sys,'platform','linux'):
+                self.assertFalse(runner._source_browser_launch_options(1000)['headless'])
+                runner.os.environ['DISPLAY']=''
+                with self.assertRaises(ValueError):runner._source_browser_launch_options(1000)
+                runner.os.environ['DISPLAY']='remote.example:99'
+                with self.assertRaises(ValueError):runner._source_browser_launch_options(1000)
+                runner.os.environ['DISPLAY']=':99';runner.os.environ['XAUTHORITY']=str(authority)+'-missing'
+                with self.assertRaises(ValueError):runner._source_browser_launch_options(1000)
+            with patch.dict(runner.os.environ,{'FLOW_BROWSER_VIRTUAL_DISPLAY':'0'}),patch.object(runner.sys,'platform','linux'):
+                self.assertTrue(runner._source_browser_launch_options(1000)['headless'])
 
     def test_browser_session_is_reused_and_resets_on_site_switch_and_idle(self):
         import types,sys
