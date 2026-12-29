@@ -242,9 +242,9 @@ async function submit(env:Env,a:Account,key:string,purpose:Purpose,slot:number){
     .bind(id,now(),now(),purpose,slot,a.id,a.max_workers,a.repository_id!,slot,key,now()+16,slot,a.workflow_sha,a.runner_slots??5,purpose).run();
   if(!reservation.meta.changes)conflict('Worker capacity changed. Refresh the pool.');
   try{
-    const result=await github<{workflow_run_id?:number}|null>(env,a,'/repos/'+a.repository+workflow+'/dispatches','POST',{ref:a.branch,inputs:{dispatch_id:id,purpose,slot:String(slot)}});
+    const result=await github<{workflow_run_id?:number}|null>(env,a,'/repos/'+a.repository+workflow+'/dispatches','POST',{ref:a.branch,return_run_details:true,inputs:{dispatch_id:id,purpose,slot:String(slot)}});
     await env.DB.prepare("UPDATE dispatches SET state='dispatched',run_id=?,updated_at=? WHERE id=? AND state='dispatching'")
-      .bind(result?.workflow_run_id?String(result.workflow_run_id):null,now(),id).run();
+      .bind(Number.isSafeInteger(result?.workflow_run_id)&&Number(result?.workflow_run_id)>0?String(result!.workflow_run_id):null,now(),id).run();
   }catch(error){
     const state=error instanceof HTTPException&&error.status===409?'completed':'uncertain';
     await env.DB.prepare("UPDATE dispatches SET state=?,updated_at=? WHERE id=? AND state='dispatching'").bind(state,now(),id).run();
@@ -305,11 +305,11 @@ export async function pool(env:Env,mode:'inspect'|'auto'|'manual'|'browse',targe
         }
         if(!account.repository_id)continue;
         const member=await inspect(env,account,key);
-        if(account.enabled&&account.state==='ready'&&member.currentScopedCapable){
+        if(member.account.enabled&&member.account.state==='ready'&&member.currentScopedCapable){
           // GitHub disables workflows on new forks and after inactivity. Repair
           // the exact verified worker automatically, even while the queue is idle.
-          await activateVerifiedWorkflow(env,key,account,member.currentScopedCapable);
-          workflowReady.add(account.id);
+          await activateVerifiedWorkflow(env,key,member.account,member.currentScopedCapable);
+          workflowReady.add(member.account.id);
         }
         if(upgrading&&member.currentScopedCapable)await resumeInterruptedRefreshes(env,account.id);
         members.push(member);
